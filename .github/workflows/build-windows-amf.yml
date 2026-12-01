@@ -1,0 +1,310 @@
+name: build-windows-amf
+
+# Custom Windows x86_64 build of mpv-omniphony (master track pinned to
+# orender-master-v0.7.0.1 + Omniphony v0.7.0 ABI 0.12) with AMD AMF headers
+# (v1.5.3) enabled so native vf=amf_frc hardware frame interpolation is compiled in.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/windows-amf-frc
+
+env:
+  OMNIPHONY_REF: v0.7.0
+
+jobs:
+  resolve-libplacebo:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - id: r
+        run: |
+          sha=$(git ls-remote https://code.videolan.org/videolan/libplacebo.git master | cut -f1)
+          echo "libplacebo master HEAD = $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build-liborender-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Omniphony (renderer source)
+        uses: actions/checkout@v5
+        with:
+          repository: mgth/Omniphony
+          ref: ${{ env.OMNIPHONY_REF }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build orender_ffi (release)
+        run: cargo build --release -p orender_ffi
+        working-directory: omniphony-renderer
+        env:
+          RUSTFLAGS: -D warnings -A dead_code -C target-feature=+crt-static
+
+      - name: Check orender.dll needs no Visual C++ runtime
+        shell: bash
+        run: |
+          if [ -f scripts/check_windows_crt_imports.py ]; then
+            python scripts/check_windows_crt_imports.py omniphony-renderer/target/release/orender.dll
+          else
+            echo "scripts/check_windows_crt_imports.py not in this Omniphony ref: check skipped"
+          fi
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item omniphony-renderer/target/release/orender.dll out/
+          Copy-Item omniphony-renderer/orender_ffi/include/orender.h out/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: liborender-windows-v0.7.0
+          path: out
+
+  build-windows:
+    needs: [resolve-libplacebo, build-liborender-windows]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bootstrap Arch + Martchus mingw-w64 repo
+        run: |
+          pacman-key --init
+          cat >> /etc/pacman.conf <<'EOF'
+
+          [ownstuff]
+          SigLevel = Optional TrustAll
+          Server = https://martchus.no-ip.biz/repo/arch/$repo/os/$arch
+          EOF
+          pacman -Syu --noconfirm
+
+      - name: Install MinGW toolchain + mpv/FEL build deps
+        run: |
+          pacman -S --noconfirm --needed \
+            base-devel git unzip zip curl rustup nasm \
+            mingw-w64-gcc \
+            mingw-w64-pkg-config \
+            mingw-w64-meson \
+            mingw-w64-libass \
+            mingw-w64-vulkan-headers mingw-w64-vulkan-icd-loader \
+            mingw-w64-shaderc mingw-w64-spirv-cross mingw-w64-lcms2 mingw-w64-zlib \
+            mingw-w64-libdvdnav mingw-w64-libdvdread \
+            mingw-w64-opus
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Install prebuilt cargo-c
+        run: |
+          CARGOC_VER=0.10.23
+          curl -sL "https://github.com/lu-zero/cargo-c/releases/download/v${CARGOC_VER}/cargo-c-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C /usr/local/bin cargo-capi cargo-cbuild cargo-cinstall cargo-ctest
+          command -v cargo-cinstall
+
+      - name: Cache FEL dep prefix (MinGW sysroot libs)
+        id: felcache
+        uses: actions/cache@v5
+        with:
+          path: |
+            /usr/x86_64-w64-mingw32/bin
+            /usr/x86_64-w64-mingw32/lib/pkgconfig
+            /usr/x86_64-w64-mingw32/lib/libplacebo*
+            /usr/x86_64-w64-mingw32/lib/libav*
+            /usr/x86_64-w64-mingw32/lib/libsw*
+            /usr/x86_64-w64-mingw32/lib/libdovi*
+            /usr/x86_64-w64-mingw32/include/libplacebo
+            /usr/x86_64-w64-mingw32/include/libav*
+            /usr/x86_64-w64-mingw32/include/libsw*
+            /usr/x86_64-w64-mingw32/include/ffnvcodec
+          key: fel-mingw-v2-${{ needs.resolve-libplacebo.outputs.sha }}-${{ hashFiles('deps-fel/**', 'patches-libplacebo/**', 'scripts/build-fel-deps.sh') }}
+
+      - name: Write meson cross-file (x86_64-w64-mingw32)
+        run: |
+          mkdir -p sysroot
+          cat > sysroot/mingw-cross.ini <<'EOF'
+          [binaries]
+          c = 'x86_64-w64-mingw32-gcc'
+          cpp = 'x86_64-w64-mingw32-g++'
+          ar = 'x86_64-w64-mingw32-ar'
+          strip = 'x86_64-w64-mingw32-strip'
+          pkg-config = 'x86_64-w64-mingw32-pkg-config'
+          windres = 'x86_64-w64-mingw32-windres'
+          dlltool = 'x86_64-w64-mingw32-dlltool'
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          EOF
+
+      - name: Build FEL deps into MinGW sysroot (cross)
+        if: steps.felcache.outputs.cache-hit != 'true'
+        run: |
+          PREFIX=/usr/x86_64-w64-mingw32 \
+          WORK="$GITHUB_WORKSPACE/fel-work" \
+          CROSS_FILE="$GITHUB_WORKSPACE/sysroot/mingw-cross.ini" \
+            bash scripts/build-fel-deps.sh --cross
+
+      - name: Verify FEL deps (cross)
+        run: |
+          x86_64-w64-mingw32-pkg-config --atleast-version=7.370 libplacebo
+          echo "libplacebo $(x86_64-w64-mingw32-pkg-config --modversion libplacebo)"
+          x86_64-w64-mingw32-pkg-config --exists dovi
+
+      - name: Build & install libsrt from source (ABI-matched to our libstdc++)
+        run: |
+          SYS=/usr/x86_64-w64-mingw32
+          pacman -S --noconfirm --needed --overwrite '*' mingw-w64-cmake mingw-w64-openssl
+          SRT_VER=1.5.5
+          curl -sLO "https://github.com/Haivision/srt/archive/refs/tags/v${SRT_VER}.tar.gz"
+          tar xzf "v${SRT_VER}.tar.gz"
+          cd "srt-${SRT_VER}"
+          mkdir build && cd build
+          x86_64-w64-mingw32-cmake .. \
+            -DENABLE_APPS=OFF -DENABLE_BONDING=OFF -DENABLE_STATIC=OFF \
+            -DENABLE_SHARED=ON -DCMAKE_INSTALL_PREFIX="$SYS"
+          cmake --build . -j"$(nproc)"
+          cmake --install .
+          if [ -f "$SYS/bin/srt.dll" ] && [ ! -f "$SYS/bin/libsrt.dll" ]; then
+            cp "$SYS/bin/srt.dll" "$SYS/bin/libsrt.dll"
+          fi
+
+      - name: Build & install Lua 5.2 (MinGW)
+        run: |
+          SYS=/usr/x86_64-w64-mingw32
+          LUA_VER=5.2.4
+          curl -sLO "https://www.lua.org/ftp/lua-${LUA_VER}.tar.gz"
+          tar xzf "lua-${LUA_VER}.tar.gz"
+          cd "lua-${LUA_VER}"
+          make PLAT=mingw CC=x86_64-w64-mingw32-gcc \
+            AR="x86_64-w64-mingw32-ar rcu" RANLIB=x86_64-w64-mingw32-ranlib mingw
+          install -Dm755 src/lua52.dll "$SYS/bin/lua52.dll"
+          install -Dm644 src/liblua.a  "$SYS/lib/liblua52.a"
+          for h in lua lualib lauxlib luaconf; do install -Dm644 "src/$h.h" "$SYS/include/$h.h"; done
+          install -d "$SYS/lib/pkgconfig"
+          cat > "$SYS/lib/pkgconfig/lua52.pc" <<EOF
+          prefix=$SYS
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: Lua
+          Description: Lua 5.2 (MinGW cross build)
+          Version: ${LUA_VER}
+          Libs: -L\${libdir} -llua52
+          Cflags: -I\${includedir}
+          EOF
+
+      - name: Build & install libbluray with BD-ISO (libudfread) support
+        run: |
+          CROSS_FILE="$GITHUB_WORKSPACE/sysroot/mingw-cross.ini" \
+            bash scripts/build-libbluray-mingw.sh
+
+      - name: Download liborender (built from source)
+        uses: actions/download-artifact@v7
+        with:
+          name: liborender-windows-v0.7.0
+          path: /tmp/liborender
+
+      - name: Install liborender into MinGW sysroot
+        run: |
+          SYS=/usr/x86_64-w64-mingw32
+          install -Dm755 /tmp/liborender/orender.dll "$SYS/bin/orender.dll"
+          install -Dm644 /tmp/liborender/orender.h   "$SYS/include/orender.h"
+          install -Dm755 /tmp/liborender/orender.dll "$SYS/lib/orender.dll"
+          install -d "$SYS/lib/pkgconfig"
+          cat > "$SYS/lib/pkgconfig/orender.pc" <<EOF
+          prefix=$SYS
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: orender
+          Description: Omniphony renderer C library
+          Version: 0.99.0
+          Libs: -L\${libdir} -lorender
+          Cflags: -I\${includedir}
+          EOF
+
+      - name: mpv source (pinned fork master tag orender-master-v0.7.0.1)
+        run: |
+          src="$(bash scripts/mpv-source.sh master --pinned)"
+          echo "MPV_DIR=$src" >> "$GITHUB_ENV"
+
+      - name: Check vendored liborender ABI header
+        run: |
+          bash scripts/check-abi-header.sh "$MPV_DIR/common/orender_abi.h" /tmp/liborender/orender.h
+
+      - name: Setup ASIO SDK
+        uses: ./.github/actions/setup-asio-sdk
+
+      - name: Install AMD AMF headers (v1.5.3) into MinGW sysroot
+        run: |
+          SYS=/usr/x86_64-w64-mingw32
+          AMF_VER=v1.5.3
+          rm -rf /tmp/AMF
+          git clone --depth 1 --branch "$AMF_VER" --filter=blob:none --sparse \
+            https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git /tmp/AMF
+          git -C /tmp/AMF sparse-checkout set --no-cone amf/public/include
+          mkdir -p "$SYS/include/AMF"
+          cp -r /tmp/AMF/amf/public/include/core "$SYS/include/AMF/"
+          cp -r /tmp/AMF/amf/public/include/components "$SYS/include/AMF/"
+          test -f "$SYS/include/AMF/core/Factory.h"
+          test -f "$SYS/include/AMF/components/FRC.h"
+
+      - name: Cross-compile mpv (MinGW, FEL + orender + AMD AMF)
+        run: |
+          cd "$MPV_DIR"
+          meson setup _b \
+            --cross-file="$GITHUB_WORKSPACE/sysroot/mingw-cross.ini" \
+            -Dorender=enabled -Dlua=lua52 -Dasio=enabled -Dasio-sdk="$ASIO_SDK_DIR" \
+            -Dd3d11=enabled -Damf=enabled -Dcuda-hwaccel=enabled \
+            -Dlibbluray=enabled -Ddvdnav=enabled
+          grep -q '#define HAVE_AMF 1' _b/config.h \
+            || { echo "!! HAVE_AMF not enabled in _b/config.h" >&2; exit 1; }
+          grep -q '#define HAVE_ORENDER 1' _b/config.h \
+            || { echo "!! HAVE_ORENDER not enabled in _b/config.h" >&2; exit 1; }
+          meson compile -C _b
+
+      - name: Package (zip, DLL-walker bundles FEL DLLs from sysroot)
+        shell: bash
+        run: |
+          SYS=/usr/x86_64-w64-mingw32
+          mkdir -p staging
+          cp "$MPV_DIR/_b/mpv.exe" staging/
+          cp "$MPV_DIR/_b/mpv.com" staging/
+          cp "$SYS/bin/orender.dll" staging/
+          cp "$SYS/include/orender.h" staging/
+          cp README.md staging/
+          should_skip() {
+            case "$1" in
+              KERNEL32.*|USER32.*|GDI32.*|ADVAPI32.*|MSVCRT.*|SHELL32.*|ole32.*|OLEAUT32.*|WS2_32.*|IMM32.*|VERSION.*|WINMM.*|d3d*|dxgi*|opengl32.*|setupapi.*|RPCRT4.*|bcrypt.*|CRYPT32.*|comdlg32.*|netapi32.*|powrprof.*|psapi.*|userenv.*|wininet.*|wintrust.*|comctl32.*|iphlpapi.*|secur32.*|uxtheme.*|dwmapi.*|crypt32.*|ncrypt.*|dnsapi.*|mpr.*|mswsock.*|odbc32.*|odbccp32.*|VCRUNTIME*|api-ms-*)
+                return 0 ;;
+            esac
+            return 1
+          }
+          worklist=(staging/mpv.exe)
+          while [ ${#worklist[@]} -gt 0 ]; do
+            exe="${worklist[0]}"; worklist=("${worklist[@]:1}")
+            for dll in $(x86_64-w64-mingw32-objdump -p "$exe" 2>/dev/null | awk '/DLL Name:/ {print $3}'); do
+              should_skip "$dll" && continue
+              [ -f "staging/$dll" ] && continue
+              if [ -f "$SYS/bin/$dll" ]; then
+                cp "$SYS/bin/$dll" staging/; worklist+=("staging/$dll"); echo "  + $dll"
+              else
+                echo "  ! NOT FOUND: $dll"
+              fi
+            done
+          done
+          for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
+            [ -f "$SYS/bin/$dll" ] && [ ! -f "staging/$dll" ] && cp "$SYS/bin/$dll" staging/ && echo "  + $dll (forced)"
+          done
+          ls -la staging/
+          cd staging && zip -r "../mpv-omniphony-amf-windows-x86_64.zip" .
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mpv-omniphony-amf-windows-x86_64
+          path: mpv-omniphony-amf-windows-x86_64.zip
